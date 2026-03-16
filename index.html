@@ -1,0 +1,504 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Camera, Trash2, CheckCircle, AlertTriangle, Copy, X, Ticket, ScanLine, QrCode, Barcode, Download, Smartphone } from 'lucide-react';
+
+// --- Firebase Importy ---
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
+
+// Inicializácia Firebase (mimo komponentu pre stabilitu)
+let fbParams = null;
+try {
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+    if (firebaseConfig) {
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        fbParams = { auth, db, appId };
+    }
+} catch (e) {
+    console.error("Firebase init failed", e);
+}
+
+export default function App() {
+    const [user, setUser] = useState(null);
+    const [scannedCodes, setScannedCodes] = useState([]);
+    const [isScannerActive, setIsScannerActive] = useState(false);
+    const [notification, setNotification] = useState(null); // { message, type }
+    const [camError, setCamError] = useState(false);
+    const [showShareModal, setShowShareModal] = useState(false);
+
+    const audioCtxRef = useRef(null);
+    const html5QrCodeRef = useRef(null);
+    const scannedCodesRef = useRef(scannedCodes);
+    const notificationTimeout = useRef(null);
+    
+    // Zabraňuje viacnásobnému skenovaniu toho istého kódu v zlomku sekundy (HW úroveň)
+    const lastScannedTime = useRef(0);
+    const lastScannedCode = useRef("");
+
+    // Udržiava referenciu na najnovšie kódy pre funkciu skenovania
+    useEffect(() => {
+        scannedCodesRef.current = scannedCodes;
+    }, [scannedCodes]);
+
+    // Čistenie skenera pri odchode z aplikácie
+    useEffect(() => {
+        return () => {
+            if (html5QrCodeRef.current && html5QrCodeRef.current.isScanning) {
+                html5QrCodeRef.current.stop().catch(console.error);
+            }
+        };
+    }, []);
+
+    // 1. Firebase Autentifikácia
+    useEffect(() => {
+        if (!fbParams) return;
+        const { auth } = fbParams;
+        const initAuth = async () => {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (e) {
+                console.error("Auth error", e);
+            }
+        };
+        initAuth();
+        const unsubscribe = onAuthStateChanged(auth, setUser);
+        return () => unsubscribe();
+    }, []);
+
+    // 2. Načítavanie dát z Cloudu (Synchronizácia v reálnom čase)
+    useEffect(() => {
+        if (!user || !fbParams) return;
+        
+        // Zdieľaná verejná databáza pre danú inštanciu aplikácie
+        const scansRef = collection(fbParams.db, 'artifacts', fbParams.appId, 'public', 'data', 'scans');
+        
+        const unsubscribe = onSnapshot(scansRef, (snapshot) => {
+            const loadedScans = [];
+            snapshot.forEach((doc) => {
+                loadedScans.push({ id: doc.id, ...doc.data() });
+            });
+            // Zoradenie od najnovších (lokálne, pre optimalizáciu databázy)
+            loadedScans.sort((a, b) => b.timestampMs - a.timestampMs);
+            setScannedCodes(loadedScans);
+        }, (error) => {
+            console.error("Firestore sync error:", error);
+        });
+
+        return () => unsubscribe();
+    }, [user]);
+
+    const triggerNotification = (message, type) => {
+        setNotification({ message, type });
+        if (notificationTimeout.current) clearTimeout(notificationTimeout.current);
+        notificationTimeout.current = setTimeout(() => {
+            setNotification(null);
+        }, 2000);
+    };
+
+    const playBeep = (type) => {
+        const audioCtx = audioCtxRef.current;
+        if (!audioCtx) return;
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+
+        const osc = audioCtx.createOscillator();
+        const gainNode = audioCtx.createGain();
+
+        osc.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+
+        if (type === 'success') {
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(1200, audioCtx.currentTime);
+            gainNode.gain.setValueAtTime(0.5, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            osc.start(audioCtx.currentTime);
+            osc.stop(audioCtx.currentTime + 0.1);
+        } else {
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(200, audioCtx.currentTime);
+            gainNode.gain.setValueAtTime(0.5, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.3);
+            osc.start(audioCtx.currentTime);
+            osc.stop(audioCtx.currentTime + 0.3);
+        }
+    };
+
+    const handleScan = async (code, result) => {
+        const now = Date.now();
+        // Debounce: Ignoruje presne ten istý kód na 1.5 sekundy (proti spamu na kamere)
+        if (code === lastScannedCode.current && now - lastScannedTime.current < 1500) {
+            return;
+        }
+        
+        lastScannedCode.current = code;
+        lastScannedTime.current = now;
+
+        // Kontrola duplicity (berie do úvahy aj kódy od kolegov vďaka real-time syncu)
+        const isDuplicate = scannedCodesRef.current.some(item => item.code === code);
+
+        if (isDuplicate) {
+            triggerNotification("Kód už bol naskenovaný!", "error");
+            playBeep("error");
+        } else {
+            // Detekcia formátu
+            const formatName = result?.result?.format?.formatName;
+            let isQR = true;
+            let typeLabel = 'QR kód';
+            
+            if (formatName && formatName !== 'QR_CODE') {
+                isQR = false;
+                typeLabel = 'Čiarový kód';
+            } else if (!formatName && /^\d+$/.test(code) && code.length <= 14) {
+                isQR = false;
+                typeLabel = 'Čiarový kód';
+            }
+
+            triggerNotification("Úspešne naskenované!", "success");
+            playBeep("success");
+            
+            const newScan = {
+                code,
+                timestamp: new Date().toLocaleTimeString(),
+                timestampMs: Date.now(),
+                isQR,
+                typeLabel
+            };
+
+            // Uloženie do Cloudu (ak je pripojený)
+            if (fbParams && user) {
+                try {
+                    // ID dokumentu sa vygeneruje automaticky knižnicou, ale pre istotu použijeme Date.now() 
+                    // pre lepšiu prevenciu proti kolíziám použijeme vygenerované UID, alebo doc() ho vygeneruje.
+                    const docRef = doc(collection(fbParams.db, 'artifacts', fbParams.appId, 'public', 'data', 'scans'));
+                    await setDoc(docRef, newScan);
+                } catch (e) {
+                    console.error("Chyba pri ukladaní do cloudu:", e);
+                }
+            } else {
+                // Offline fallback (ak nie je internet)
+                setScannedCodes(prev => [{ ...newScan, id: Date.now().toString() }, ...prev]);
+            }
+        }
+    };
+
+    const loadScriptAndStart = () => {
+        const startScanner = async () => {
+            if (!window.Html5Qrcode) {
+                setTimeout(startScanner, 100);
+                return;
+            }
+            try {
+                html5QrCodeRef.current = new window.Html5Qrcode("reader");
+                await html5QrCodeRef.current.start(
+                    { facingMode: "environment" }, // Preferuje zadnú kameru
+                    { 
+                        fps: 10, 
+                        qrbox: (viewfinderWidth, viewfinderHeight) => {
+                            const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+                            return { width: minEdge * 0.85, height: minEdge * 0.85 };
+                        }, 
+                        aspectRatio: 1.0 
+                    },
+                    (decodedText, decodedResult) => handleScan(decodedText, decodedResult),
+                    () => {} 
+                );
+                setCamError(false);
+            } catch (err) {
+                console.error("Camera error:", err);
+                setCamError(true);
+            }
+        };
+
+        if (!document.getElementById('html5qrcode-script')) {
+            const script = document.createElement('script');
+            script.id = 'html5qrcode-script';
+            script.src = "https://unpkg.com/html5-qrcode";
+            script.onload = startScanner;
+            document.head.appendChild(script);
+        } else {
+            startScanner();
+        }
+    };
+
+    const startApp = () => {
+        if (!audioCtxRef.current) {
+            audioCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        setIsScannerActive(true);
+        setTimeout(loadScriptAndStart, 100);
+    };
+
+    const stopApp = async () => {
+        if (html5QrCodeRef.current && html5QrCodeRef.current.isScanning) {
+            try {
+                await html5QrCodeRef.current.stop();
+                html5QrCodeRef.current.clear();
+            } catch (error) {
+                console.error("Failed to stop scanner:", error);
+            }
+        }
+        setIsScannerActive(false);
+    };
+
+    const copyToClipboard = (text) => {
+        try {
+            const textArea = document.createElement("textarea");
+            textArea.value = text;
+            document.body.appendChild(textArea);
+            textArea.select();
+            document.execCommand("copy");
+            document.body.removeChild(textArea);
+            triggerNotification("Skopírované do schránky", "success");
+        } catch (err) {
+            console.error('Failed to copy', err);
+        }
+    };
+
+    const removeCode = async (id) => {
+        if (fbParams && user) {
+            try {
+                await deleteDoc(doc(fbParams.db, 'artifacts', fbParams.appId, 'public', 'data', 'scans', id));
+            } catch (e) {
+                console.error("Error deleting", e);
+            }
+        } else {
+            setScannedCodes(prev => prev.filter(item => item.id !== id));
+        }
+    };
+
+    const clearAllCodes = async () => {
+        if (fbParams && user) {
+            try {
+                const deletePromises = scannedCodes.map(item =>
+                    deleteDoc(doc(fbParams.db, 'artifacts', fbParams.appId, 'public', 'data', 'scans', item.id))
+                );
+                await Promise.all(deletePromises);
+            } catch (e) {
+                console.error("Error clearing all", e);
+            }
+        } else {
+            setScannedCodes([]);
+        }
+    };
+
+    const exportToTxt = () => {
+        if (scannedCodes.length === 0) {
+            triggerNotification("Žiadne kódy na export", "error");
+            return;
+        }
+        
+        let content = "kulturaTO.sk - Naskenované lístky (Súhrnný Report)\n";
+        content += `Dátum exportu: ${new Date().toLocaleString('sk-SK')}\n`;
+        content += `Celkom naskenovaných lístkov: ${scannedCodes.length}\n`;
+        content += "----------------------------------------\n\n";
+        
+        scannedCodes.forEach((item, index) => {
+            content += `${index + 1}. kód: ${item.code}\n   Typ: ${item.typeLabel} | Čas: ${item.timestamp}\n\n`;
+        });
+
+        const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        const filenameDate = new Date().toISOString().slice(0, 10);
+        link.setAttribute("download", `kulturaTO_listky_${filenameDate}.txt`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        
+        triggerNotification("Súbor bol stiahnutý", "success");
+    };
+
+    return (
+        <div className="flex flex-col h-screen bg-slate-50 text-slate-900 font-sans mx-auto max-w-md shadow-2xl relative overflow-hidden">
+            <style>
+                {`
+                    #reader {
+                        width: 100%;
+                        border: none !important;
+                    }
+                    #reader video {
+                        object-fit: cover !important;
+                        width: 100% !important;
+                        height: 100% !important;
+                    }
+                    #reader__scan_region {
+                        background-color: #0f172a;
+                    }
+                `}
+            </style>
+
+            {/* Hlavička */}
+            <header className="bg-white shadow-md border-b-4 border-red-600 p-4 z-10 flex justify-between items-center shrink-0">
+                <div className="flex items-center gap-3">
+                    {/* Zelený/šedý indikátor cloudového pripojenia */}
+                    <div className={`w-2.5 h-2.5 rounded-full ${user ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]' : 'bg-slate-300'}`} title={user ? "Online synchronizácia je aktívna" : "Režim offline"}></div>
+                    <h1 className="text-xl font-black tracking-tight">
+                        <span className="text-red-600">kultúra</span><span className="text-blue-900">TO</span>.sk
+                    </h1>
+                </div>
+                <div className="flex items-center gap-2">
+                    <button 
+                        onClick={() => setShowShareModal(true)} 
+                        className="text-blue-600 p-2 hover:bg-blue-50 rounded-full transition-colors relative"
+                        title="Pripojiť ďalší telefón"
+                    >
+                        <Smartphone size={22} />
+                        <span className="absolute top-1 right-1 w-2 h-2 bg-red-500 rounded-full border border-white"></span>
+                    </button>
+                    {scannedCodes.length > 0 && (
+                        <button 
+                            onClick={clearAllCodes} 
+                            className="text-red-500 p-2 hover:bg-red-50 rounded-full transition-colors"
+                            title="Vymazať celú databázu"
+                        >
+                            <Trash2 size={22} />
+                        </button>
+                    )}
+                </div>
+            </header>
+
+            {/* Kamera / Skener Oblasť */}
+            <div className="relative bg-slate-900 w-full shrink-0 flex items-center justify-center overflow-hidden border-b-4 border-slate-800" style={{ height: '55vh', minHeight: '380px' }}>
+                {!isScannerActive ? (
+                    <button
+                        onClick={startApp}
+                        className="flex items-center gap-3 bg-blue-600 hover:bg-blue-500 text-white px-8 py-4 rounded-full shadow-xl font-bold uppercase tracking-wider active:scale-95 transition-all"
+                    >
+                        <ScanLine size={24} />
+                        Spustiť skener
+                    </button>
+                ) : (
+                    <>
+                        {camError ? (
+                            <div className="text-white text-center p-6">
+                                <AlertTriangle size={40} className="mx-auto text-red-400 mb-2" />
+                                <p>Nepodarilo sa spustiť kameru. Uistite sa, že ste povolili prístup v prehliadači.</p>
+                                <button onClick={stopApp} className="mt-4 px-4 py-2 bg-white/20 hover:bg-white/30 transition-colors rounded-full font-bold">Zavrieť kameru</button>
+                            </div>
+                        ) : (
+                            <div id="reader" className="w-full h-full"></div>
+                        )}
+                        
+                        <button 
+                            onClick={stopApp} 
+                            className="absolute bottom-6 right-6 bg-red-600/90 backdrop-blur-md p-4 rounded-full text-white hover:bg-red-500 transition-colors z-40 shadow-2xl border border-red-400/30"
+                        >
+                            <X size={24} />
+                        </button>
+                    </>
+                )}
+
+                {/* Notifikácie (Zelená / Červená) */}
+                <div 
+                    className={`absolute top-6 left-1/2 -translate-x-1/2 px-6 py-3 rounded-full shadow-2xl flex items-center gap-3 transition-all duration-300 z-50 text-white font-bold tracking-wide w-max max-w-[90%] ${
+                        notification ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-4 pointer-events-none'
+                    } ${notification?.type === 'success' ? 'bg-green-500' : 'bg-red-600'}`}
+                >
+                    {notification?.type === 'success' ? <CheckCircle size={22} className="shrink-0" /> : <AlertTriangle size={22} className="shrink-0" />}
+                    <span className="truncate">{notification?.message}</span>
+                </div>
+            </div>
+
+            {/* Zoznam naskenovaných kódov */}
+            <div className="flex-1 overflow-y-auto p-4 bg-slate-50">
+                <div className="mb-4 flex justify-between items-center px-1 border-b border-slate-200 pb-2">
+                    <h2 className="text-xs font-bold text-slate-500 uppercase tracking-widest flex items-center gap-1">
+                        Zdieľaná Databáza ({scannedCodes.length})
+                    </h2>
+                    {scannedCodes.length > 0 && (
+                        <button 
+                            onClick={exportToTxt}
+                            className="flex items-center gap-1 text-xs text-blue-700 hover:text-blue-900 font-bold px-3 py-1.5 rounded-lg bg-blue-100 hover:bg-blue-200 transition-colors shadow-sm"
+                            title="Uložiť do telefónu"
+                        >
+                            <Download size={16} />
+                            EXPORT
+                        </button>
+                    )}
+                </div>
+
+                {scannedCodes.length === 0 ? (
+                    <div className="text-center text-slate-400 mt-16 flex flex-col items-center gap-3">
+                        <ScanLine size={56} className="text-slate-300 opacity-50" />
+                        <p className="font-medium">Zatiaľ neboli naskenované<br/>žiadne lístky.</p>
+                    </div>
+                ) : (
+                    <div className="flex flex-col gap-3 pb-6">
+                        {scannedCodes.map((item) => (
+                            <div key={item.id} className={`bg-white p-4 rounded-xl shadow-sm border border-slate-200 border-l-4 ${item.isQR ? 'border-l-blue-600' : 'border-l-red-600'} flex items-center justify-between transition-all hover:shadow-md`}>
+                                <div className="overflow-hidden pr-4 flex-1">
+                                    <div className="flex items-center gap-2 mb-1">
+                                        {item.isQR ? <QrCode size={14} className="text-blue-600" /> : <Barcode size={14} className="text-red-600" />}
+                                        <p className={`text-xs font-bold ${item.isQR ? 'text-blue-600' : 'text-red-600'}`}>
+                                            {item.typeLabel} • {item.timestamp}
+                                        </p>
+                                    </div>
+                                    <p className="font-mono text-slate-800 text-sm font-semibold break-all line-clamp-2">
+                                        {item.code}
+                                    </p>
+                                </div>
+                                <div className="flex gap-1 shrink-0 bg-slate-50 rounded-lg p-1 border border-slate-100">
+                                    <button 
+                                        onClick={() => copyToClipboard(item.code)} 
+                                        className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-100 rounded-md transition-colors"
+                                        title="Kopírovať"
+                                    >
+                                        <Copy size={18} />
+                                    </button>
+                                    <button 
+                                        onClick={() => removeCode(item.id)} 
+                                        className="p-2 text-slate-500 hover:text-red-600 hover:bg-red-100 rounded-md transition-colors"
+                                        title="Odstrániť"
+                                    >
+                                        <X size={18} />
+                                    </button>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                )}
+            </div>
+
+            {/* Modálne Okno pre Zdieľanie */}
+            {showShareModal && (
+                <div className="absolute inset-0 bg-slate-900/90 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
+                    <div className="bg-white rounded-3xl p-8 w-full max-w-sm relative flex flex-col items-center text-center shadow-2xl animate-in fade-in zoom-in duration-300">
+                        <button onClick={() => setShowShareModal(false)} className="absolute top-4 right-4 text-slate-400 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 p-2 rounded-full transition-colors">
+                            <X size={20} />
+                        </button>
+                        
+                        <Smartphone size={48} className="text-blue-600 mb-4" />
+                        <h3 className="text-2xl font-black text-slate-800 mb-2 leading-tight">Pripojiť ďalší telefón</h3>
+                        
+                        <p className="text-slate-500 mb-6 text-sm">
+                            Naskenujte tento kód pomocou fotoaparátu na inom telefóne. Zariadenia budú <strong className="text-green-600">prepojené online</strong> a zabránia dvojitému použitiu lístkov!
+                        </p>
+                        
+                        <div className="bg-white p-3 rounded-2xl shadow-sm border-2 border-slate-100 mb-6">
+                            <img 
+                                src={`https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(window.location.href)}&margin=0`} 
+                                alt="QR Kód pre zdieľanie aplikácie" 
+                                className="w-48 h-48 mx-auto"
+                            />
+                        </div>
+                        
+                        <button 
+                            onClick={() => { copyToClipboard(window.location.href); triggerNotification("Odkaz skopírovaný", "success"); }}
+                            className="text-xs text-slate-500 hover:text-blue-600 font-medium py-2 px-4 bg-slate-50 rounded-lg flex items-center gap-2"
+                        >
+                            <Copy size={14} /> Skopírovať webový odkaz na zdieľanie
+                        </button>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
